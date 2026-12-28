@@ -1,38 +1,100 @@
 name: IOE Exam Notice Bot
+
 on:
-  schedule:
-    - cron: "*/15 * * * *"
   workflow_dispatch:
+    inputs:
+      trigger_source:
+        description: "Trigger source (supabase or manual)"
+        required: false
+        default: "manual"
+        type: string
+      mode:
+        description: "Active scheduling mode"
+        required: false
+        default: "result"
+        type: string
+
+concurrency:
+  group: exam-bot-main
+  cancel-in-progress: false
+
 jobs:
   run-exam-bot:
     runs-on: ubuntu-latest
     steps:
+      - name: Acquire Supabase execution lock
+        id: acquire_lock
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          TRIGGER_SOURCE: ${{ inputs.trigger_source || 'manual' }}
+          RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_SERVICE_ROLE_KEY" ]; then
+            echo "Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY secret"
+            exit 1
+          fi
+
+          RESPONSE=$(curl -sS -w "\n%{http_code}" -X POST \
+            "${SUPABASE_URL}/rest/v1/rpc/acquire_bot_lock" \
+            -H "apikey: ${SUPABASE_SERVICE_ROLE_KEY}" \
+            -H "Authorization: Bearer ${SUPABASE_SERVICE_ROLE_KEY}" \
+            -H "Content-Type: application/json" \
+            -d "{\"p_source\":\"${TRIGGER_SOURCE}\",\"p_run_id\":\"${RUN_ID}\",\"p_ttl_seconds\":600}")
+
+          HTTP_CODE=$(echo "$RESPONSE" | tail -n1)
+          BODY=$(echo "$RESPONSE" | sed '$d')
+
+          echo "Lock acquire HTTP status: $HTTP_CODE, body: $BODY"
+          if [ "$HTTP_CODE" != "200" ]; then
+            echo "Failed to call acquire_bot_lock"
+            exit 1
+          fi
+
+          if [ "$BODY" = "true" ]; then
+            echo "acquired=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Execution lock is currently held by another run; exiting cleanly."
+            echo "acquired=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Checkout repository
+        if: steps.acquire_lock.outputs.acquired == 'true'
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
       - name: Set up Python
+        if: steps.acquire_lock.outputs.acquired == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+
       - name: Pull latest changes safely
+        if: steps.acquire_lock.outputs.acquired == 'true'
         run: |
           git config user.name "exam-bot"
           git config user.email "exam-bot@users.noreply.github.com"
           git stash push -m "pre-run stash" || true
           git pull --rebase origin main
           git stash pop || true
+
       - name: Install dependencies
+        if: steps.acquire_lock.outputs.acquired == 'true'
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
+
       - name: Run exam notice bot
+        if: steps.acquire_lock.outputs.acquired == 'true'
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           ROLE_ID: ${{ secrets.ROLE_ID }}
         run: |
           python main.py
+
       - name: Commit and push state and attachments if changed
+        if: steps.acquire_lock.outputs.acquired == 'true'
         run: |
           git config user.name "exam-bot"
           git config user.email "exam-bot@users.noreply.github.com"
@@ -44,3 +106,18 @@ jobs:
           else
             echo "No new state or attachments to commit"
           fi
+
+      - name: Release Supabase execution lock
+        if: always() && steps.acquire_lock.outputs.acquired == 'true'
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          curl -sS -X POST \
+            "${SUPABASE_URL}/rest/v1/rpc/release_bot_lock" \
+            -H "apikey: ${SUPABASE_SERVICE_ROLE_KEY}" \
+            -H "Authorization: Bearer ${SUPABASE_SERVICE_ROLE_KEY}" \
+            -H "Content-Type: application/json" \
+            -d "{\"p_run_id\":\"${RUN_ID}\",\"p_status\":\"${JOB_STATUS}\"}" > /dev/null || true
