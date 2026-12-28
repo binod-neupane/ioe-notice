@@ -94,6 +94,7 @@ jobs:
           python main.py
 
       - name: Commit and push state and attachments if changed
+        id: commit_push
         if: steps.acquire_lock.outputs.acquired == 'true'
         run: |
           git config user.name "exam-bot"
@@ -103,8 +104,10 @@ jobs:
           if ! git diff --cached --quiet; then
             git commit -m "Update exam notice state and attachments"
             git push origin main
+            echo "notice_found=true" >> "$GITHUB_OUTPUT"
           else
             echo "No new state or attachments to commit"
+            echo "notice_found=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Release Supabase execution lock
@@ -114,10 +117,11 @@ jobs:
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
           JOB_STATUS: ${{ job.status }}
+          NOTICE_FOUND: ${{ steps.commit_push.outputs.notice_found || 'false' }}
         run: |
           curl -sS -X POST \
             "${SUPABASE_URL}/rest/v1/rpc/release_bot_lock" \
             -H "apikey: ${SUPABASE_SERVICE_ROLE_KEY}" \
             -H "Authorization: Bearer ${SUPABASE_SERVICE_ROLE_KEY}" \
             -H "Content-Type: application/json" \
-            -d "{\"p_run_id\":\"${RUN_ID}\",\"p_status\":\"${JOB_STATUS}\"}" > /dev/null || true
+            -d "{\"p_run_id\":\"${RUN_ID}\",\"p_status\":\"${JOB_STATUS}\",\"p_notice_found\":${NOTICE_FOUND}}" > /dev/null || true
